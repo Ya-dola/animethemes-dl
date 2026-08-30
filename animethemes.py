@@ -1,16 +1,24 @@
 """
-pulls from animethemes and MAL/AniList
-sort and modify the gotten list
+AnimeThemes / MAL / AniList compatibility layer for animethemes-dl.
+
+Patched for the current AnimeThemes GraphQL API.
 """
-import requests
+
+import copy
 import json
 import time
+
+import requests
+
 from printer import fprint
 from globals import Opts
 
-THEMESURL = 'https://animethemes-api.herokuapp.com/api/v1/'
-MALURL = 'https://myanimelist.net/animelist/{user}/load.json'
-ALURL = 'https://graphql.anilist.co'
+
+THEMESURL = "https://graphql.animethemes.moe"
+MALURL = "https://myanimelist.net/animelist/{user}/load.json"
+ALURL = "https://graphql.anilist.co"
+
+
 ALQUERY = """
 query userList($user: String) {
     MediaListCollection(userName: $user, type: ANIME) {
@@ -20,6 +28,7 @@ query userList($user: String) {
                 score
                 priority
                 media {
+                    id
                     idMal
                     title {
                         romaji
@@ -31,229 +40,1265 @@ query userList($user: String) {
 }
 """
 
-def themes_get(*args,**kwargs):
-    """
-    get data from animethemes-api
-    args reffer to the url ('id',12345) -> URL/id/12345
-    kwargs reffer to the arguments (sort=3,x='w') -> ?sort=3&x=w
-    """
-    url = THEMESURL+'/'.join(map(str,args))
-    url += '&'.join(k+'='+str(v) for k,v in kwargs.items())
-    r = requests.get(url)
-    if r.status_code == 200:
-        return r.json()
-    else:
-        r.raise_for_status()
+
+def _post_graphql(url, query, variables=None, label="GraphQL"):
+    payload = {"query": query}
+
+    if variables is not None:
+        payload["variables"] = variables
+
+    response = requests.post(
+        url,
+        json=payload,
+        timeout=60,
+    )
+
+    try:
+        data = response.json()
+    except ValueError:
+        response.raise_for_status()
+        raise RuntimeError(
+            f"{label} returned a non-JSON response."
+        )
+
+    if data.get("errors"):
+        messages = [
+            error.get("message", str(error))
+            for error in data["errors"]
+        ]
+
+        raise RuntimeError(
+            f"{label} error:\n"
+            + "\n".join(messages)
+        )
+
+    response.raise_for_status()
+
+    return data.get("data", {})
+
+
+def _chunks(items, size):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def _safe_alias(prefix, value):
+    return f"{prefix}{int(value)}"
+
+
+def _pick_anime_title(title):
+    title = title or {}
+
+    return (
+        title.get("romaji")
+        or title.get("english")
+        or title.get("native")
+        or ""
+    )
+
+
+def _pick_song_title(title):
+    title = title or {}
+
+    return (
+        title.get("romaji")
+        or title.get("native")
+        or ""
+    )
+
+
+def _video_quality(video):
+    parts = []
+
+    tags = video.get("tags")
+
+    if tags:
+        parts.extend(
+            part.strip()
+            for part in tags.split(",")
+            if part.strip()
+        )
+
+    if video.get("nc"):
+        parts.append("NC")
+
+    # The old downloader checks for the literal "Trans"
+    # when --no-dialogue is enabled.
+    if video.get("subbed"):
+        parts.append("Trans")
+
+    if video.get("lyrics"):
+        parts.append("Lyrics")
+
+    if video.get("uncen"):
+        parts.append("Uncen")
+
+    resolution = video.get("resolution")
+
+    if resolution:
+        parts.append(str(resolution))
+
+    source = video.get("source")
+
+    if source:
+        parts.append(str(source))
+
+    seen = set()
+    clean = []
+
+    for part in parts:
+        text = str(part).strip()
+
+        if not text:
+            continue
+
+        key = text.lower()
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        clean.append(text)
+
+    return ", ".join(clean)
+
 
 def get_mirror_value(mirror):
     """
-    get a value of the mirror with Opts.Download.preffered
-    adds extra points based on the amount of tags (0.1 for every tag)
+    Score a mirror using Opts.Download.preffered.
     """
-    mirror = mirror['quality'].lower()
-      
+
+    quality = (
+        mirror.get("quality")
+        or ""
+    ).lower()
+
     value = 0
-    points = len(Opts.Download.preffered)
-    for i in Opts.Download.preffered:
-        if i in mirror:
+    points = len(
+        Opts.Download.preffered
+    )
+
+    for preferred in Opts.Download.preffered:
+        if preferred in quality:
             value += points
+
         points -= 1
-    if len(mirror) > 0:
-        value += 0.1*(mirror.count(',')+1)
+
+    if quality:
+        value += (
+            0.1
+            * (
+                quality.count(",")
+                + 1
+            )
+        )
+
     return value
+
+
+def _animethemes_selection():
+    return """
+        id
+        title {
+            romaji
+            english
+            native
+        }
+        slug
+        year
+        animethemes {
+            type
+            sequence
+            song {
+                title {
+                    romaji
+                    native
+                }
+            }
+            animethemeentries {
+                notes
+                nsfw
+                spoiler
+                version
+                videos {
+                    edges {
+                        node {
+                            link
+                            tags
+                            resolution
+                            nc
+                            subbed
+                            lyrics
+                            uncen
+                            source
+                            audio {
+                                link
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    """
+
+
+def themes_get_by_anilist_ids(
+    anilist_ids
+):
+    """
+    Fetch AnimeThemes records by AniList ID.
+
+    GraphQL aliases let us keep track of which
+    AniList ID belongs to each returned anime.
+    """
+
+    ids = sorted(
+        {
+            int(anilist_id)
+            for anilist_id
+            in anilist_ids
+            if anilist_id is not None
+        }
+    )
+
+    if not ids:
+        return {}
+
+    found = {}
+
+    selection = (
+        _animethemes_selection()
+    )
+
+    # Moderate batches so a large AniList does
+    # not create one giant GraphQL request.
+    for batch in _chunks(
+        ids,
+        40,
+    ):
+        fields = []
+
+        for anilist_id in batch:
+            alias = _safe_alias(
+                "a",
+                anilist_id,
+            )
+
+            fields.append(
+                f"""
+                {alias}: findAnimeByExternalSite(
+                    site: ANILIST,
+                    id: [{anilist_id}]
+                ) {{
+                    {selection}
+                }}
+                """
+            )
+
+        query = (
+            "query AnimeThemesBatch {\n"
+            + "\n".join(fields)
+            + "\n}"
+        )
+
+        data = _post_graphql(
+            THEMESURL,
+            query,
+            label=(
+                "AnimeThemes GraphQL"
+            ),
+        )
+
+        for anilist_id in batch:
+            alias = _safe_alias(
+                "a",
+                anilist_id,
+            )
+
+            matches = (
+                data.get(alias)
+                or []
+            )
+
+            if matches:
+                found[
+                    anilist_id
+                ] = matches[0]
+
+    return found
+
+
+def resolve_anilist_ids_from_mal(
+    mal_ids
+):
+    """
+    Convert MAL IDs to AniList IDs.
+
+    This keeps MAL mode and the old --id
+    option working.
+    """
+
+    ids = sorted(
+        {
+            int(mal_id)
+            for mal_id
+            in mal_ids
+            if mal_id is not None
+        }
+    )
+
+    if not ids:
+        return {}
+
+    mapping = {}
+
+    for batch in _chunks(
+        ids,
+        40,
+    ):
+        fields = []
+
+        for mal_id in batch:
+            alias = _safe_alias(
+                "m",
+                mal_id,
+            )
+
+            fields.append(
+                f"""
+                {alias}: Media(
+                    idMal: {mal_id},
+                    type: ANIME
+                ) {{
+                    id
+                    idMal
+                }}
+                """
+            )
+
+        query = (
+            "query AniListMalLookup {\n"
+            + "\n".join(fields)
+            + "\n}"
+        )
+
+        data = _post_graphql(
+            ALURL,
+            query,
+            label="AniList GraphQL",
+        )
+
+        for mal_id in batch:
+            alias = _safe_alias(
+                "m",
+                mal_id,
+            )
+
+            media = data.get(alias)
+
+            if (
+                media
+                and media.get("id")
+                is not None
+            ):
+                mapping[
+                    mal_id
+                ] = int(
+                    media["id"]
+                )
+
+    return mapping
+
+
+def format_animethemes_anime(
+    raw_anime,
+    mal_id,
+):
+    """
+    Convert the new AnimeThemes response into
+    the old structure downloader.py expects.
+    """
+
+    anime_title = (
+        _pick_anime_title(
+            raw_anime.get(
+                "title"
+            )
+        )
+    )
+
+    short_title = (
+        raw_anime.get("slug")
+        or anime_title
+    )
+
+    output = {
+        "mal_id": int(mal_id),
+        "title": anime_title,
+        "short_title": short_title,
+        "year": (
+            raw_anime.get("year")
+            or 0
+        ),
+        "cover": None,
+        "themes": [],
+    }
+
+    for theme in (
+        raw_anime.get(
+            "animethemes"
+        )
+        or []
+    ):
+        theme_type = str(
+            theme.get("type")
+            or ""
+        )
+
+        sequence = (
+            theme.get("sequence")
+        )
+
+        if sequence is None:
+            display_type = (
+                theme_type
+            )
+        else:
+            display_type = (
+                f"{theme_type}"
+                f"{sequence}"
+            )
+
+        song = (
+            theme.get("song")
+            or {}
+        )
+
+        song_title = (
+            _pick_song_title(
+                song.get("title")
+            )
+        )
+
+        if not song_title:
+            song_title = (
+                display_type
+                or "Unknown Theme"
+            )
+
+        mirrors = []
+        note_parts = []
+
+        for entry in (
+            theme.get(
+                "animethemeentries"
+            )
+            or []
+        ):
+            notes = (
+                entry.get("notes")
+            )
+
+            if notes:
+                note_parts.append(
+                    str(notes)
+                )
+
+            # downloader.py already checks
+            # these words for its filters.
+            if entry.get("nsfw"):
+                note_parts.append(
+                    "NSFW"
+                )
+
+            if entry.get("spoiler"):
+                note_parts.append(
+                    "Spoiler"
+                )
+
+            video_connection = (
+                entry.get("videos")
+                or {}
+            )
+
+            edges = (
+                video_connection.get(
+                    "edges"
+                )
+                or []
+            )
+
+            for edge in edges:
+                video = (
+                    (edge or {}).get(
+                        "node"
+                    )
+                    or {}
+                )
+
+                video_link = (
+                    video.get("link")
+                )
+
+                audio = (
+                    video.get("audio")
+                    or {}
+                )
+
+                audio_link = (
+                    audio.get("link")
+                )
+
+                if (
+                    not video_link
+                    or not audio_link
+                ):
+                    continue
+
+                mirrors.append(
+                    {
+                        "mirror": (
+                            video_link
+                        ),
+                        "audio": (
+                            audio_link
+                        ),
+                        "quality": (
+                            _video_quality(
+                                video
+                            )
+                        ),
+                    }
+                )
+
+        # Remove exact duplicate mirrors.
+        unique_mirrors = []
+        seen = set()
+
+        for mirror in mirrors:
+            key = (
+                mirror.get(
+                    "mirror"
+                ),
+                mirror.get(
+                    "audio"
+                ),
+            )
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+            unique_mirrors.append(
+                mirror
+            )
+
+        if not unique_mirrors:
+            continue
+
+        unique_mirrors.sort(
+            key=get_mirror_value,
+            reverse=True,
+        )
+
+        # Remove duplicate notes while
+        # keeping their original order.
+        clean_notes = []
+        seen_notes = set()
+
+        for note in note_parts:
+            if note in seen_notes:
+                continue
+
+            seen_notes.add(note)
+            clean_notes.append(
+                note
+            )
+
+        output["themes"].append(
+            {
+                "type": (
+                    display_type
+                ),
+                "title": (
+                    song_title
+                ),
+                "notes": (
+                    " | ".join(
+                        clean_notes
+                    )
+                ),
+                "mirrors": (
+                    unique_mirrors
+                ),
+            }
+        )
+
+    return output
+
 
 def parse_anime(anime):
     """
-    parses anime data
-    adds short_title and sorts mirrors
+    Compatibility helper for the old project.
+
+    OP1, OP2, ED1, etc. are kept separate.
     """
-    new_themes = {}
-    for theme in anime['themes']:
-        
-        type_short = theme['type'].split()
-        if len(type_short) == 2:
-            type_short,type_long = type_short
-        else:
-            type_short = type_short[0]
-        
-        if type_short in new_themes:
-            new_themes[type_short]['mirrors'].extend(theme['mirrors'])
-        else:
-            theme['type'] = type_short
-            new_themes[type_short] = theme
-    
-    anime["short_title"] = (theme["mirrors"][0]["mirror"][30:].split('-')[0])
-    new_themes_parsed = []
-    for theme in new_themes.values():
-        theme['mirrors'].sort(key=get_mirror_value,reverse=True)
-        new_themes_parsed.append(theme)
-    anime['themes'] = new_themes_parsed
-    
+
+    for theme in (
+        anime.get("themes", [])
+    ):
+        theme.get(
+            "mirrors",
+            [],
+        ).sort(
+            key=get_mirror_value,
+            reverse=True,
+        )
+
     return anime
 
-def get_themes(username,type='mal'):
-    """
-    gets parsed themes with a username and type ['mal' | 'anilist]
-    """
-    if username == '':
-        return []
-    Opts.Download.preffered = [i.lower() for i in Opts.Download.preffered]
-    
-    data = themes_get(type,username)
-    for i,anime in enumerate(data):
-        data[i] = parse_anime(anime)
 
-    return data
+def mal_get_short(
+    username,
+    **kwargs,
+):
+    """
+    Get one page of a MAL list.
+    """
 
-def mal_get_short(username,**kwargs):
-    """
-    gets a MAL list with a username
-    kwargs reffer to the arguments (sort=3,x='w') -> ?sort=3&x=w
-    """
-    url = MALURL.format(user=username)+'?'
-    url += '&'.join(k+'='+str(v) for k,v in kwargs.items())
-    r = requests.get(url)
-    if r.status_code == 200:
-        return r.json()
-    else:
-        if r.status_code == 500:
-            fprint('error','too many requests made, try again later')
-        r.raise_for_status()
-        
+    url = (
+        MALURL.format(
+            user=username
+        )
+        + "?"
+    )
 
-def mal_get_unsorted(username,**kwargs):
+    url += "&".join(
+        key
+        + "="
+        + str(value)
+        for key, value
+        in kwargs.items()
+    )
+
+    response = requests.get(
+        url,
+        timeout=60,
+    )
+
+    if (
+        response.status_code
+        == 200
+    ):
+        return response.json()
+
+    if (
+        response.status_code
+        == 500
+    ):
+        fprint(
+            "error",
+            (
+                "too many requests "
+                "made, try again later"
+            ),
+        )
+
+    response.raise_for_status()
+
+
+def mal_get_unsorted(
+    username,
+    **kwargs,
+):
     """
-    gets your entire list if it goes over 300 anime
+    Get a complete MAL list,
+    including lists over 300 entries.
     """
-    out = []
+
+    output = []
     offset = 0
+
     while True:
-        kwargs['offset'] = offset
-        data = mal_get_short(username,**kwargs)
-        if data:
-            out.extend(data)
-        elif len(data) < 300: # no more anime
-            return out
+        kwargs["offset"] = (
+            offset
+        )
+
+        data = mal_get_short(
+            username,
+            **kwargs,
+        )
+
+        if not data:
+            return output
+
+        output.extend(data)
+
+        if len(data) < 300:
+            return output
+
         offset += 300
 
-def mal_get(username,**kwargs):
+
+def mal_get(
+    username,
+    **kwargs,
+):
     """
-    gets your entire list sorted by status
+    Get MAL list sorted into the
+    old status buckets.
     """
-    if username == '':
+
+    if username == "":
         return []
-    out = [[] for _ in range(0,7)]
-    data = mal_get_unsorted(username,**kwargs)
+
+    output = [
+        []
+        for _ in range(7)
+    ]
+
+    data = mal_get_unsorted(
+        username,
+        **kwargs,
+    )
+
     for anime in data:
-        out[anime['status']].append(anime)
-    
-    return out
+        output[
+            anime["status"]
+        ].append(anime)
+
+    return output
+
 
 def sort_al(data):
     """
-    sorts out AniList data by status to resemble MAL's system
+    Convert AniList data into the MAL-like
+    format the original downloader expects.
     """
-    out = [[] for _ in range(0,7)]
-    data = data["data"]["MediaListCollection"]["lists"]
-    for entries in data:
-        entries = entries['entries']
-        status = {
-            'PLANNING':6,
-            'CURRENT':1,
-            'COMPLETED':2,
-            'DROPPED':4,
-            'PAUSED':3
-        }[entries[0]['status']]
-        for entry in entries:
-            out[status].append({
-                'status':status,
-                'score':entry['score'],
-                'priority_string':entry['priority'],
-                'anime_id':entry['media']['idMal'],
-                'anime_title':entry['media']['title']['romaji']
-            })
-    return out
 
-def al_get(username,variables={}):
+    output = [
+        []
+        for _ in range(7)
+    ]
+
+    lists = (
+        data.get(
+            "data",
+            {},
+        )
+        .get(
+            "MediaListCollection",
+            {},
+        )
+        .get(
+            "lists",
+            [],
+        )
+    )
+
+    status_map = {
+        "CURRENT": 1,
+        "COMPLETED": 2,
+        "PAUSED": 3,
+        "DROPPED": 4,
+        "PLANNING": 6,
+        "REPEATING": 2,
+    }
+
+    for anime_list in lists:
+        for entry in (
+            anime_list.get(
+                "entries"
+            )
+            or []
+        ):
+            status_name = (
+                entry.get(
+                    "status"
+                )
+            )
+
+            if (
+                status_name
+                not in status_map
+            ):
+                continue
+
+            media = (
+                entry.get("media")
+                or {}
+            )
+
+            mal_id = (
+                media.get("idMal")
+            )
+
+            anilist_id = (
+                media.get("id")
+            )
+
+            # The old downloader is built
+            # around MAL IDs, so skip shows
+            # AniList cannot map to MAL.
+            if (
+                mal_id is None
+                or anilist_id
+                is None
+            ):
+                continue
+
+            status = (
+                status_map[
+                    status_name
+                ]
+            )
+
+            output[
+                status
+            ].append(
+                {
+                    "status": (
+                        status
+                    ),
+                    "score": (
+                        entry.get(
+                            "score",
+                            0,
+                        )
+                    ),
+                    "priority_string": (
+                        entry.get(
+                            "priority",
+                            0,
+                        )
+                    ),
+                    "anime_id": int(
+                        mal_id
+                    ),
+                    "anilist_id": int(
+                        anilist_id
+                    ),
+                    "anime_title": (
+                        media
+                        .get(
+                            "title",
+                            {},
+                        )
+                        .get(
+                            "romaji"
+                        )
+                        or ""
+                    ),
+                }
+            )
+
+    return output
+
+
+def al_get(
+    username,
+    variables=None,
+):
     """
-    gets data from AniList using 
-    variables reffer to JQuery variables
+    Get the user's list from AniList.
     """
-    if username == '':
+
+    if username == "":
         return []
-    variables['user'] = username
-    json_arg = {'query': ALQUERY, 'variables': variables}
-    r = requests.post(ALURL,json=json_arg)
-    if "errors" in r:
-        fprint('error',f"{'; '.join(i['message'] for i in r['errors'])}\n{r['errors']}")
-    if r.status_code == 200:
-        return sort_al(r.json())
-    else:
-        r.raise_for_status()
-    
 
-def get_proper(username,anilist=False,extra_ids=[],**mal_kwargs):
-    """
-    gets proper data from MAL/AniList
-    sorted by status (0 = extra ids)
-    """
-    t = time.time()
-    fprint('get',f'getting data from {"anilist.co" if anilist else "myanimelist.net"}',end='')
-    if anilist:
-        list_data = al_get(username)
-    else:
-        list_data = mal_get(username,**mal_kwargs)
-    fprint(' | '+str(int((time.time()-t)*1000))+'ms')
-    
-    t = time.time()
-    fprint('get','getting data from themes.moe',end='')
-    if anilist:
-        themes_data = get_themes(username,'anilist')
-    else:
-        themes_data = get_themes(username,'mal')
-    extra_themes_data = []
-    for malid in extra_ids:
-        data = parse_anime(themes_get('id',malid))
-        data['mal_data'] = {
-            'status':5,
-            'score':10,
-            'priority_string':'High',
-            'anime_id':malid,
-            'anime_title':''
+    if variables is None:
+        variables = {}
+
+    variables = dict(
+        variables
+    )
+
+    variables["user"] = (
+        username
+    )
+
+    data = _post_graphql(
+        ALURL,
+        ALQUERY,
+        variables=variables,
+        label="AniList GraphQL",
+    )
+
+    return sort_al(
+        {
+            "data": data
         }
-        extra_themes_data.append(data)
-    fprint(' | '+str(int((time.time()-t)*1000))+'ms')
-    
-    
-    mal_dict = {} # {12345:{'mal_data':{...},'status':1},...}
-    for status,animes in enumerate(list_data):
-        for anime in animes:
-            mal_dict[anime['anime_id']] = {'mal_data':anime,'status':status}
+    )
 
-    mal_list = {i:[] for i in range(0,7)}
-    for anime in themes_data:
-        mal_id = anime['mal_id']
-        if mal_id not in mal_dict:
+
+def get_proper(
+    username,
+    anilist=False,
+    extra_ids=None,
+    **mal_kwargs,
+):
+    """
+    Get MAL/AniList list data, fetch themes
+    from the current AnimeThemes API, then
+    return the old structure downloader.py
+    expects.
+    """
+
+    if extra_ids is None:
+        extra_ids = []
+
+    Opts.Download.preffered = [
+        item.lower()
+        for item
+        in Opts.Download.preffered
+    ]
+
+    # -------------------------------------
+    # Get the user's anime list
+    # -------------------------------------
+
+    started = time.time()
+
+    fprint(
+        "get",
+        (
+            "getting data from "
+            + (
+                "anilist.co"
+                if anilist
+                else "myanimelist.net"
+            )
+        ),
+        end="",
+    )
+
+    if anilist:
+        list_data = al_get(
+            username
+        )
+    else:
+        list_data = mal_get(
+            username,
+            **mal_kwargs,
+        )
+
+    fprint(
+        " | "
+        + str(
+            int(
+                (
+                    time.time()
+                    - started
+                )
+                * 1000
+            )
+        )
+        + "ms"
+    )
+
+    # -------------------------------------
+    # Build MAL ID -> AniList ID map
+    # -------------------------------------
+
+    mal_to_anilist = {}
+
+    if anilist:
+        for status_list in (
+            list_data
+        ):
+            for anime in (
+                status_list
+            ):
+                mal_id = (
+                    anime.get(
+                        "anime_id"
+                    )
+                )
+
+                anilist_id = (
+                    anime.get(
+                        "anilist_id"
+                    )
+                )
+
+                if (
+                    mal_id
+                    is None
+                    or anilist_id
+                    is None
+                ):
+                    continue
+
+                mal_to_anilist[
+                    int(mal_id)
+                ] = int(
+                    anilist_id
+                )
+
+    else:
+        mal_ids = []
+
+        for status_list in (
+            list_data
+        ):
+            for anime in (
+                status_list
+            ):
+                mal_id = (
+                    anime.get(
+                        "anime_id"
+                    )
+                )
+
+                if (
+                    mal_id
+                    is not None
+                ):
+                    mal_ids.append(
+                        int(mal_id)
+                    )
+
+        mal_to_anilist.update(
+            resolve_anilist_ids_from_mal(
+                mal_ids
+            )
+        )
+
+    # The original --id option means
+    # MyAnimeList ID. Keep that behavior.
+    extra_mal_ids = [
+        int(mal_id)
+        for mal_id
+        in extra_ids
+        if mal_id is not None
+    ]
+
+    unresolved_extra = [
+        mal_id
+        for mal_id
+        in extra_mal_ids
+        if mal_id
+        not in mal_to_anilist
+    ]
+
+    if unresolved_extra:
+        mal_to_anilist.update(
+            resolve_anilist_ids_from_mal(
+                unresolved_extra
+            )
+        )
+
+    # -------------------------------------
+    # Fetch AnimeThemes data
+    # -------------------------------------
+
+    started = time.time()
+
+    fprint(
+        "get",
+        (
+            "getting data from "
+            "AnimeThemes GraphQL"
+        ),
+        end="",
+    )
+
+    raw_by_anilist = (
+        themes_get_by_anilist_ids(
+            mal_to_anilist.values()
+        )
+    )
+
+    themes_by_mal = {}
+
+    for (
+        mal_id,
+        anilist_id,
+    ) in mal_to_anilist.items():
+
+        raw_anime = (
+            raw_by_anilist.get(
+                anilist_id
+            )
+        )
+
+        if not raw_anime:
             continue
-        status = mal_dict[mal_id]['status']
-        mal_data = mal_dict[mal_id]['mal_data']
-        anime['mal_data'] = mal_data
-        mal_list[status].append(anime)
-        
-    mal_list[0] = extra_themes_data
-    
+
+        parsed = (
+            format_animethemes_anime(
+                raw_anime,
+                mal_id,
+            )
+        )
+
+        if parsed.get("themes"):
+            themes_by_mal[
+                mal_id
+            ] = parsed
+
+    fprint(
+        " | "
+        + str(
+            int(
+                (
+                    time.time()
+                    - started
+                )
+                * 1000
+            )
+        )
+        + "ms"
+    )
+
+    # -------------------------------------
+    # Put theme data back into old
+    # downloader status buckets
+    # -------------------------------------
+
+    mal_list = {
+        status: []
+        for status
+        in range(7)
+    }
+
+    list_mal_ids = set()
+
+    for (
+        status,
+        animes,
+    ) in enumerate(
+        list_data
+    ):
+        for list_anime in (
+            animes
+        ):
+            mal_id = (
+                list_anime.get(
+                    "anime_id"
+                )
+            )
+
+            if mal_id is None:
+                continue
+
+            mal_id = int(
+                mal_id
+            )
+
+            list_mal_ids.add(
+                mal_id
+            )
+
+            theme_anime = (
+                themes_by_mal.get(
+                    mal_id
+                )
+            )
+
+            if not theme_anime:
+                continue
+
+            anime = copy.deepcopy(
+                theme_anime
+            )
+
+            anime[
+                "mal_data"
+            ] = list_anime
+
+            mal_list[
+                status
+            ].append(
+                anime
+            )
+
+    # -------------------------------------
+    # Explicit --id shows
+    # -------------------------------------
+
+    extras = []
+
+    for mal_id in (
+        extra_mal_ids
+    ):
+        # Don't duplicate a show already
+        # present on the user's list.
+        if (
+            mal_id
+            in list_mal_ids
+        ):
+            continue
+
+        theme_anime = (
+            themes_by_mal.get(
+                mal_id
+            )
+        )
+
+        if not theme_anime:
+            continue
+
+        anime = copy.deepcopy(
+            theme_anime
+        )
+
+        anime["mal_data"] = {
+            "status": 5,
+            "score": 10,
+            "priority_string": (
+                "High"
+            ),
+            "anime_id": mal_id,
+            "anime_title": (
+                anime.get(
+                    "title",
+                    "",
+                )
+            ),
+        }
+
+        extras.append(anime)
+
+    mal_list[0] = extras
+
     return mal_list
-    
-if __name__ == '__main__':
+
+
+if __name__ == "__main__":
     Opts.Print.quiet = False
     Opts.Download.preffered = []
-    
-    x = get_proper('sadru',False)
-    y = get_proper('sadru',True)
-    json.dump(x,open('animethemes.malsave.json','w'),indent=4)
-    json.dump(y,open('animethemes.alsave.json','w'),indent=4)
-    
-    # x = mal_get('sadru')
-    # y = al_get('sadru')
-    # json.dump(x,open('animethemes.malsave.json','w'),indent=4)
-    # json.dump(y,open('animethemes.alsave.json','w'),indent=4)
+
+    x = get_proper(
+        "sadru",
+        False,
+    )
+
+    y = get_proper(
+        "sadru",
+        True,
+    )
+
+    with open(
+        "animethemes.malsave.json",
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(
+            x,
+            file,
+            indent=4,
+            ensure_ascii=False,
+        )
+
+    with open(
+        "animethemes.alsave.json",
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(
+            y,
+            file,
+            indent=4,
+            ensure_ascii=False,
+        )
