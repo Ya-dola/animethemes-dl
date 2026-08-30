@@ -201,55 +201,145 @@ def add_metadata(path,metadata,add_coverart):
         fprint('error',f"couldn't add metadata: {e}",start='\n')
         return False
 
-def download_theme(theme_data,webm_folder=None,mp3_folder=None,no_redownload=False):
+def download_theme(theme_data, webm_folder=None, mp3_folder=None, no_redownload=False):
     """
-    downloads a theme with given theme data and destination
+    Downloads a theme video normally with requests, then converts
+    it to the requested audio format with ffmpeg.
+
+    Patched to avoid pySmartDL 503/retry issues.
     """
-    # generate a folder to save webm files
+
+    # Decide where the temporary WebM should go.
     if webm_folder is None:
-        filename = os.path.join(mp3_folder,theme_data["filename"])
+        filename = os.path.join(mp3_folder, theme_data["filename"])
     else:
-        filename = os.path.join(webm_folder,theme_data["filename"])
-    exwebm,exmp3 = os.path.isfile(filename),os.path.isfile(os.path.splitext(filename)[0]+'.mp3')
-    
-    # determine what files are needed
+        filename = os.path.join(webm_folder, theme_data["filename"])
+
+    mp3_filename = os.path.splitext(filename)[0] + "." + Opts.Download.audio_format
+
+    exwebm = os.path.isfile(filename)
+    exmp3 = os.path.isfile(mp3_filename)
+
     if no_redownload:
         needmp3 = mp3_folder is not None and not exmp3
-        needwebm = (webm_folder is not None and not exwebm) or (needmp3 and not exwebm)
+        needwebm = (
+            (webm_folder is not None and not exwebm)
+            or (needmp3 and not exwebm)
+        )
     else:
         needwebm = True
         needmp3 = mp3_folder is not None
-    
-    # download webm file if file does not exist
+
+    webm_dest = filename
+    remove_webm = False
+
+    # Download WebM using requests instead of pySmartDL.
     if needwebm:
-        fprint('download',theme_data['filename'])
-        obj = SmartDL(theme_data["mirrors"],filename,progress_bar=not Opts.Print.quiet)
-        try:
-            obj.start()
-        except Exception as e:
-            fprint('error',str(e))
-        webm_dest = obj.get_dest()
-        remove_webm = True
-    else:
-        webm_dest = filename
-        remove_webm = False
-    
-    # download mp3 file if file does not exist
+        fprint("download", theme_data["filename"])
+
+        success = False
+        last_error = None
+
+        for mirror in theme_data["mirrors"]:
+            try:
+                response = requests.get(
+                    mirror,
+                    stream=True,
+                    timeout=60,
+                )
+
+                if response.status_code != 200:
+                    last_error = (
+                        f"HTTP {response.status_code} "
+                        f"for {mirror}"
+                    )
+                    continue
+
+                os.makedirs(
+                    os.path.dirname(filename),
+                    exist_ok=True,
+                )
+
+                with open(filename, "wb") as file:
+                    for chunk in response.iter_content(
+                        chunk_size=1024 * 1024
+                    ):
+                        if chunk:
+                            file.write(chunk)
+
+                # Make sure we actually got a file.
+                if (
+                    os.path.isfile(filename)
+                    and os.path.getsize(filename) > 0
+                ):
+                    success = True
+                    break
+
+            except Exception as e:
+                last_error = str(e)
+
+        if not success:
+            fprint(
+                "error",
+                "all video mirrors failed"
+                + (
+                    f": {last_error}"
+                    if last_error
+                    else ""
+                ),
+            )
+            return {
+                "mp3": None,
+                "webm": None,
+            }
+
+        remove_webm = webm_folder is None
+
+    # Convert to MP3/audio.
     if needmp3:
+        if not os.path.isfile(webm_dest):
+            fprint(
+                "error",
+                f"downloaded WebM does not exist: {webm_dest}",
+            )
+            return {
+                "mp3": None,
+                "webm": None,
+            }
+
         if not needwebm:
-            fprint('convert',theme_data['filename'])
-        mp3dest = convert_ffmpeg(webm_dest,save_folder=mp3_folder)
-        add_metadata(mp3dest,theme_data["metadata"],Opts.Download.coverart)
+            fprint(
+                "convert",
+                theme_data["filename"],
+            )
+
+        mp3dest = convert_ffmpeg(
+            webm_dest,
+            save_folder=mp3_folder,
+        )
+
+        add_metadata(
+            mp3dest,
+            theme_data["metadata"],
+            Opts.Download.coverart,
+        )
     else:
         mp3dest = None
-    
-    # delete webm folder is deemed neccesary
+
+    # Delete temporary WebM when only audio was requested.
     if webm_folder is None:
-        if remove_webm:
+        if (
+            remove_webm
+            and os.path.isfile(webm_dest)
+        ):
             os.remove(webm_dest)
+
         webm_dest = None
-    
-    return {"mp3":mp3dest,"webm":webm_dest}
+
+    return {
+        "mp3": mp3dest,
+        "webm": webm_dest,
+    }
 
 _LAST_DOWNLOAD_TIME = 10.0
 def download_theme_audio_server(theme_data,mp3_folder=None,no_redownload=False,data_size=65536,timeout=30):
